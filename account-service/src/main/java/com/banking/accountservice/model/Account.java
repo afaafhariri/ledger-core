@@ -21,6 +21,9 @@ public class Account {
     @GeneratedValue(strategy = GenerationType.UUID)
     private String id;
 
+    @Column(nullable = false)
+    private String userId;
+
     @Column(unique = true, nullable = false)
     private String accountNumber;
 
@@ -46,6 +49,9 @@ public class Account {
 
     @Column(nullable = false, precision = 15, scale = 2)
     private BigDecimal dailyTransactionLimit;
+
+    @Version
+    private Long version;
 
     @CreationTimestamp
     private LocalDateTime createdAt;

@@ -8,11 +8,14 @@ spring:
     driver-class-name: com.mysql.cj.jdbc.Driver
   jpa:
     hibernate:
-      ddl-auto: update
-    show-sql: true
+      ddl-auto: validate
+    show-sql: false
     properties:
       hibernate:
         dialect: org.hibernate.dialect.MySQLDialect
+  flyway:
+    enabled: true
+    baseline-on-migrate: true
   kafka:
     bootstrap-servers: kafka:29092
     producer:
@@ -27,6 +30,13 @@ razorpay:
   key-id: ${RAZORPAY_KEY_ID:changeme}
   key-secret: ${RAZORPAY_KEY_SECRET:changeme}
   webhook-secret: ${RAZORPAY_WEBHOOK_SECRET:changeme}
+
+account:
+  service:
+    url: ${ACCOUNT_SERVICE_URL:http://account-service:8081}
+
+internal:
+  service-key: ${INTERNAL_SERVICE_KEY:ledger-core-internal-service-secret}
 
 management:
   endpoints:

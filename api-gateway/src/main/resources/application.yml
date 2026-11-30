@@ -3,15 +3,26 @@ spring:
     name: api-gateway
   data:
     redis:
-      host: redis
-      port: 6379
+      host: ${SPRING_DATA_REDIS_HOST:localhost}
+      port: ${SPRING_DATA_REDIS_PORT:6379}
   cloud:
     gateway:
       routes:
 
+        # Auth Routes (hosted in Account Service)
+        - id: auth-service
+          uri: ${ACCOUNT_SERVICE_URL:http://account-service:8081}
+          predicates:
+            - Path=/api/v1/auth/**
+          filters:
+            - name: RequestRateLimiter
+              args:
+                redis-rate-limiter.replenishRate: 5
+                redis-rate-limiter.burstCapacity: 10
+
         # Account Service Routes
         - id: account-service
-          uri: http://account-service:8081
+          uri: ${ACCOUNT_SERVICE_URL:http://account-service:8081}
           predicates:
             - Path=/api/v1/accounts/**
           filters:
@@ -22,7 +33,7 @@ spring:
 
         # Transaction Service Routes
         - id: transaction-service
-          uri: http://transaction-service:8082
+          uri: ${TRANSACTION_SERVICE_URL:http://transaction-service:8082}
           predicates:
             - Path=/api/v1/transactions/**
           filters:
@@ -33,7 +44,7 @@ spring:
 
         # Payment Service Routes
         - id: payment-service
-          uri: http://payment-service:8083
+          uri: ${PAYMENT_SERVICE_URL:http://payment-service:8083}
           predicates:
             - Path=/api/v1/payments/**
           filters:
@@ -41,6 +52,10 @@ spring:
               args:
                 redis-rate-limiter.replenishRate: 5
                 redis-rate-limiter.burstCapacity: 10
+
+jwt:
+  secret: ${JWT_SECRET:ledger-core-dev-jwt-secret-key-must-be-at-least-32-chars!}
+
 server:
   port: 8080
 
@@ -48,4 +63,4 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info,gateway
+        include: health,info,gateway,prometheus

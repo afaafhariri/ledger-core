@@ -1,7 +1,10 @@
 package com.banking.paymentservice.service;
 
+import com.banking.paymentservice.client.AccountServiceClient;
+import com.banking.paymentservice.dto.AccountOwnerResponse;
 import com.banking.paymentservice.dto.CreatePaymentRequest;
 import com.banking.paymentservice.dto.PaymentOrderResponse;
+import com.banking.paymentservice.exception.GlobalExceptionHandler.ForbiddenException;
 import com.banking.paymentservice.model.Payment;
 import com.banking.paymentservice.model.PaymentStatus;
 import com.banking.paymentservice.repository.PaymentRepository;
@@ -27,6 +30,7 @@ public class PaymentService {
 
     private final PaymentRepository paymentRepository;
     private final KafkaTemplate<String, Object> kafkaTemplate;
+    private final AccountServiceClient accountServiceClient;
 
     @Value("${razorpay.key-id}")
     private String keyId;
@@ -39,7 +43,9 @@ public class PaymentService {
 
 
     public PaymentOrderResponse createPaymentOrder(
-            CreatePaymentRequest request) throws RazorpayException {
+            CreatePaymentRequest request, String userId, String userRole) throws RazorpayException {
+
+        verifyAccountOwnership(request.getAccountNumber(), userId, userRole);
 
         log.info("Creating payment order for account: {} amount: {}",
                 request.getAccountNumber(), request.getAmount());
@@ -149,6 +155,19 @@ public class PaymentService {
 
         } catch (Exception e) {
             log.error("Error handling payment failure: {}", e.getMessage());
+        }
+    }
+
+    private void verifyAccountOwnership(String accountNumber, String userId, String userRole) {
+        if ("ROLE_ADMIN".equals(userRole)) {
+            return;
+        }
+        if (userId == null || userId.isBlank()) {
+            throw new ForbiddenException("Missing authenticated user context");
+        }
+        AccountOwnerResponse owner = accountServiceClient.getAccountOwner(accountNumber);
+        if (owner == null || !userId.equals(owner.getUserId())) {
+            throw new ForbiddenException("You do not own account: " + accountNumber);
         }
     }
 

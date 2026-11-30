@@ -33,7 +33,10 @@ server:
 # Account Service URL for Feign Client (Balance Check - Pattern 3)
 account:
   service:
-    url: http://account-service:8081
+    url: ${ACCOUNT_SERVICE_URL:http://account-service:8081}
+
+internal:
+  service-key: ${INTERNAL_SERVICE_KEY:ledger-core-internal-service-secret}
 
 # Fraud Detection Rules
 fraud:

@@ -20,38 +20,41 @@ public class TransactionController {
 
     private final TransactionService transactionService;
 
-    // Transfer money between accounts
     @PostMapping("/transfer")
     public ResponseEntity<TransactionResponse> transfer(
-            @Valid @RequestBody TransferRequest request) {
+            @Valid @RequestBody TransferRequest request,
+            @RequestHeader(value = "X-User-Id", required = false) String userId,
+            @RequestHeader(value = "X-User-Role", required = false) String userRole) {
         return ResponseEntity.status(HttpStatus.CREATED)
-                .body(transactionService.transfer(request));
+                .body(transactionService.transfer(request, userId, userRole));
     }
 
-    // Get transaction by ID
     @GetMapping("/{transactionId}")
     public ResponseEntity<TransactionResponse> getTransaction(
-            @PathVariable String transactionId) {
+            @PathVariable String transactionId,
+            @RequestHeader(value = "X-User-Id", required = false) String userId,
+            @RequestHeader(value = "X-User-Role", required = false) String userRole) {
         return ResponseEntity.ok(
-                transactionService.getTransaction(transactionId));
+                transactionService.getTransaction(transactionId, userId, userRole));
     }
 
-    // Get transaction history for account
     @GetMapping("/account/{accountNumber}")
     public ResponseEntity<List<TransactionResponse>> getHistory(
-            @PathVariable String accountNumber) {
+            @PathVariable String accountNumber,
+            @RequestHeader(value = "X-User-Id", required = false) String userId,
+            @RequestHeader(value = "X-User-Role", required = false) String userRole) {
         return ResponseEntity.ok(
-                transactionService.getTransactionHistory(accountNumber));
+                transactionService.getTransactionHistory(accountNumber, userId, userRole));
     }
-
 
     @PostMapping("/{transactionId}/verify")
     public ResponseEntity<TransactionResponse> verifyTransaction(
             @PathVariable String transactionId,
-            @RequestParam String otp) {
-        log.info("OTP verification request — transaction: {}",
-                transactionId);
+            @RequestParam String otp,
+            @RequestHeader(value = "X-User-Id", required = false) String userId,
+            @RequestHeader(value = "X-User-Role", required = false) String userRole) {
+        log.info("OTP verification request — transaction: {}", transactionId);
         return ResponseEntity.ok(
-                transactionService.verifyOTP(transactionId, otp));
+                transactionService.verifyOTP(transactionId, otp, userId, userRole));
     }
 }

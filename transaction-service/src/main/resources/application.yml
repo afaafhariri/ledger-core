@@ -8,11 +8,14 @@ spring:
     driver-class-name: com.mysql.cj.jdbc.Driver
   jpa:
     hibernate:
-      ddl-auto: update
-    show-sql: true
+      ddl-auto: validate
+    show-sql: false
     properties:
       hibernate:
         dialect: org.hibernate.dialect.MySQLDialect
+  flyway:
+    enabled: true
+    baseline-on-migrate: true
   kafka:
     bootstrap-servers: localhost:29092
     consumer:
@@ -44,7 +47,10 @@ server:
 
 account:
   service:
-    url: http://account-service:8081
+    url: ${ACCOUNT_SERVICE_URL:http://account-service:8081}
+
+internal:
+  service-key: ${INTERNAL_SERVICE_KEY:ledger-core-internal-service-secret}
 
 management:
   endpoints:
