@@ -24,10 +24,12 @@ public class PaymentController {
     // Create Razorpay payment order
     @PostMapping("/create-order")
     public ResponseEntity<PaymentOrderResponse> createPaymentOrder(
-            @Valid @RequestBody CreatePaymentRequest request)
+            @Valid @RequestBody CreatePaymentRequest request,
+            @RequestHeader(value = "X-User-Id", required = false) String userId,
+            @RequestHeader(value = "X-User-Role", required = false) String userRole)
             throws RazorpayException {
         return ResponseEntity.status(HttpStatus.CREATED)
-                .body(paymentService.createPaymentOrder(request));
+                .body(paymentService.createPaymentOrder(request, userId, userRole));
     }
 
     // Razorpay webhook endpoint

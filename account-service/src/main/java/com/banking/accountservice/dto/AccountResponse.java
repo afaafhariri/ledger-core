@@ -14,6 +14,7 @@ import java.time.LocalDateTime;
 @NoArgsConstructor
 public class AccountResponse {
     private String id;
+    private String userId;
     private String accountNumber;
     private String accountHolderName;
     private String email;

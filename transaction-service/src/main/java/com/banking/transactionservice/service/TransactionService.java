@@ -1,10 +1,13 @@
 package com.banking.transactionservice.service;
 
 import com.banking.transactionservice.client.AccountServiceClient;
+import com.banking.transactionservice.dto.AccountOwnerResponse;
 import com.banking.transactionservice.dto.TransactionResponse;
 import com.banking.transactionservice.dto.TransferRequest;
 import com.banking.transactionservice.event.TransactionCompletedEvent;
 import com.banking.transactionservice.event.TransactionInitiatedEvent;
+import com.banking.transactionservice.exception.GlobalExceptionHandler.ForbiddenException;
+import com.banking.transactionservice.exception.GlobalExceptionHandler.ResourceNotFoundException;
 import com.banking.transactionservice.model.Transaction;
 import com.banking.transactionservice.model.TransactionStatus;
 import com.banking.transactionservice.model.TransactionType;
@@ -40,17 +43,24 @@ public class TransactionService {
     private static final String FRAUD_DETECTED_TOPIC = "fraud.detected";
 
 
-    public TransactionResponse transfer(TransferRequest request){
+    public TransactionResponse transfer(TransferRequest request, String userId, String userRole){
+
+        verifyAccountOwnership(request.getSenderAccountNumber(), userId, userRole);
 
         log.info("SAGA START - Transfer: {} -> {} amount: {}",
                 request.getSenderAccountNumber(),
                 request.getReceiverAccountNumber(),
                 request.getAmount());
 
-        // SAGA STEP 1: Deduct from sender
+        String referenceNumber = UUID.randomUUID().toString();
+
+        // SAGA STEP 1: Deduct from sender (idempotent via referenceNumber)
         accountServiceClient.deductBalance(
                 request.getSenderAccountNumber(),
-                request.getAmount());
+                request.getAmount(),
+                referenceNumber,
+                "TRANSFER",
+                request.getDescription());
 
         Transaction transaction = new Transaction();
         transaction.setSenderAccountNumber(request.getSenderAccountNumber());
@@ -59,7 +69,7 @@ public class TransactionService {
         transaction.setType(TransactionType.TRANSFER);
         transaction.setStatus(TransactionStatus.PROCESSING);
         transaction.setDescription(request.getDescription());
-        transaction.setReferenceNumber(UUID.randomUUID().toString());
+        transaction.setReferenceNumber(referenceNumber);
 
         Transaction savedTransaction = transactionRepository.save(transaction);
         log.info("Transaction saved as PROCESSING: {}", savedTransaction.getId());
@@ -79,16 +89,18 @@ public class TransactionService {
         return mapToResponse(savedTransaction);
     }
 
-    public TransactionResponse getTransaction(String transactionId){
-        return mapToResponse(transactionRepository
+    public TransactionResponse getTransaction(String transactionId, String userId, String userRole){
+        Transaction transaction = transactionRepository
                 .findById(transactionId)
-                .orElseThrow(() ->  new RuntimeException(
-                        "Transaction not found: "+transactionId
-                )));
+                .orElseThrow(() -> new ResourceNotFoundException(
+                        "Transaction not found: " + transactionId
+                ));
+        verifyAccountOwnership(transaction.getSenderAccountNumber(), userId, userRole);
+        return mapToResponse(transaction);
     }
 
-    public List<TransactionResponse> getTransactionHistory(String accountNumber){
-
+    public List<TransactionResponse> getTransactionHistory(String accountNumber, String userId, String userRole){
+        verifyAccountOwnership(accountNumber, userId, userRole);
         return transactionRepository
                 .findBySenderAccountNumberOrderByCreatedAtDesc(accountNumber)
                 .stream()
@@ -96,13 +108,15 @@ public class TransactionService {
                 .collect(Collectors.toList());
     }
 
-    public TransactionResponse verifyOTP(String transactionID, String otp){
+    public TransactionResponse verifyOTP(String transactionID, String otp, String userId, String userRole){
         log.info("OTP verification for the transaction: {}", transactionID);
 
         Transaction transaction = transactionRepository.findById(transactionID)
-                .orElseThrow(() -> new RuntimeException(
-                        "Transaction not found "+transactionID
+                .orElseThrow(() -> new ResourceNotFoundException(
+                        "Transaction not found " + transactionID
                 ));
+
+        verifyAccountOwnership(transaction.getSenderAccountNumber(), userId, userRole);
 
         String otpKey = "verification:otp" + transactionID;
         String storedOtp = redisTemplate.opsForValue().get(otpKey);
@@ -137,10 +151,13 @@ public class TransactionService {
                 transaction.getSenderAccountNumber(),
                 transaction.getAmount());
 
-        // CREDIT MONEY BACK TO SENDER SYNCHRONOUSLY
+        // CREDIT MONEY BACK TO SENDER SYNCHRONOUSLY (idempotent via transactionId)
         accountServiceClient.creditBalance(
                 transaction.getSenderAccountNumber(),
-                transaction.getAmount());
+                transaction.getAmount(),
+                transaction.getId(),
+                "SAGA_REFUND",
+                reason);
 
         transaction.setStatus(TransactionStatus.FLAGGED);
         transaction.setFailureReason(reason +
@@ -211,6 +228,19 @@ public class TransactionService {
         completeTransaction(transaction);
     }
 
+
+    private void verifyAccountOwnership(String accountNumber, String userId, String userRole) {
+        if ("ROLE_ADMIN".equals(userRole)) {
+            return;
+        }
+        if (userId == null || userId.isBlank()) {
+            throw new ForbiddenException("Missing authenticated user context");
+        }
+        AccountOwnerResponse owner = accountServiceClient.getAccountOwner(accountNumber);
+        if (owner == null || !userId.equals(owner.getUserId())) {
+            throw new ForbiddenException("You do not own account: " + accountNumber);
+        }
+    }
 
     private TransactionResponse mapToResponse(Transaction transaction){
 
