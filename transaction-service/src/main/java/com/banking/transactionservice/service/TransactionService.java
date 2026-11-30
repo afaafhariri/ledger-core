@@ -6,8 +6,8 @@ import com.banking.transactionservice.dto.BalanceChangeResponse;
 import com.banking.transactionservice.dto.TransactionResponse;
 import com.banking.transactionservice.dto.TransferRequest;
 import com.banking.transactionservice.event.TransactionCompletedEvent;
-import com.banking.transactionservice.event.TransactionInitiatedEvent;
 import com.banking.transactionservice.exception.GlobalExceptionHandler.BusinessValidationException;
+import com.banking.transactionservice.exception.GlobalExceptionHandler.ConflictException;
 import com.banking.transactionservice.exception.GlobalExceptionHandler.ForbiddenException;
 import com.banking.transactionservice.exception.GlobalExceptionHandler.ResourceNotFoundException;
 import com.banking.transactionservice.model.Transaction;
@@ -21,6 +21,8 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.List;
@@ -33,6 +35,9 @@ import java.util.stream.Collectors;
 @Slf4j
 @RequiredArgsConstructor
 public class TransactionService {
+
+    public static final String OTP_KEY_PREFIX = "verification:otp:";
+    public static final int MAX_OTP_ATTEMPTS = 3;
 
     private final TransactionRepository transactionRepository;
     private final AccountServiceClient accountServiceClient;
@@ -101,6 +106,7 @@ public class TransactionService {
         transaction.setStatus(TransactionStatus.PROCESSING);
         transaction.setDescription(request.getDescription());
         transaction.setReferenceNumber(referenceNumber);
+        transaction.setOtpAttempts(0);
 
         Transaction savedTransaction = transactionRepository.save(transaction);
         log.info("Transaction saved as PROCESSING: {}", savedTransaction.getId());
@@ -149,32 +155,53 @@ public class TransactionService {
                 .collect(Collectors.toList());
     }
 
-    @Transactional
+    @Transactional(noRollbackFor = BusinessValidationException.class)
     public TransactionResponse verifyOTP(String transactionID, String otp, String userId, String userRole) {
-        log.info("OTP verification for the transaction: {}", transactionID);
+        log.info("OTP verification for transaction: {}", transactionID);
 
-        Transaction transaction = transactionRepository.findById(transactionID)
+        Transaction transaction = transactionRepository.findByIdForUpdate(transactionID)
                 .orElseThrow(() -> new ResourceNotFoundException(
                         "Transaction not found " + transactionID
                 ));
 
         verifyAccountOwnership(transaction.getSenderAccountNumber(), userId, userRole);
 
-        String otpKey = "verification:otp" + transactionID;
-        String storedOtp = redisTemplate.opsForValue().get(otpKey);
+        // State machine guard: prevent re-entry on COMPLETED, REFUNDED, PROCESSING, etc.
+        if (transaction.getStatus() != TransactionStatus.PENDING_VERIFICATION) {
+            throw new ConflictException(
+                    "Transaction " + transactionID + " is not pending OTP verification (status: "
+                            + transaction.getStatus() + ")");
+        }
 
-        if (storedOtp == null) {
+        String otpKey = OTP_KEY_PREFIX + transactionID;
+        String storedOtp = redisTemplate.opsForValue().get(otpKey);
+        boolean isExpired = storedOtp == null
+                || (transaction.getOtpExpiresAt() != null && LocalDateTime.now().isAfter(transaction.getOtpExpiresAt()));
+
+        if (isExpired) {
             log.warn("OTP expired for transaction: {}", transactionID);
+            redisTemplate.delete(otpKey);
             compensateTransaction(transaction, "OTP expired - transaction cancelled and amount refunded");
             return mapToResponse(transaction);
         }
 
-        if (!storedOtp.equals(otp)) {
-            log.warn("Wrong OTP - blocking account and refunding: {}", transactionID);
-            redisTemplate.delete(otpKey);
-            blockAccountAndCompensate(transaction,
-                    "Wrong OTP entered - transaction cancelled, account blocked for security");
-            return mapToResponse(transaction);
+        if (otp == null || !constantTimeEquals(storedOtp, otp.trim())) {
+            int attempts = transaction.getOtpAttempts() + 1;
+            transaction.setOtpAttempts(attempts);
+
+            if (attempts >= MAX_OTP_ATTEMPTS) {
+                log.warn("Max OTP attempts ({}) reached - blocking account and refunding: {}",
+                        MAX_OTP_ATTEMPTS, transactionID);
+                redisTemplate.delete(otpKey);
+                blockAccountAndCompensate(transaction,
+                        "Maximum OTP attempts exceeded - transaction cancelled, account blocked for security");
+                return mapToResponse(transaction);
+            }
+
+            transactionRepository.save(transaction);
+            int remaining = MAX_OTP_ATTEMPTS - attempts;
+            log.warn("Invalid OTP for transaction {} (attempt {}/{})", transactionID, attempts, MAX_OTP_ATTEMPTS);
+            throw new BusinessValidationException("Invalid OTP. Remaining attempts: " + remaining);
         }
 
         log.info("OTP verified - completing transaction: {}", transactionID);
@@ -183,10 +210,29 @@ public class TransactionService {
         return mapToResponse(transaction);
     }
 
+    @Transactional
+    public boolean compensateExpiredOtp(String transactionId) {
+        Transaction transaction = transactionRepository.findByIdForUpdate(transactionId)
+                .orElse(null);
+        if (transaction == null || transaction.getStatus() != TransactionStatus.PENDING_VERIFICATION) {
+            return false;
+        }
+        if (transaction.getOtpExpiresAt() != null && LocalDateTime.now().isBefore(transaction.getOtpExpiresAt())) {
+            return false;
+        }
+
+        redisTemplate.delete(OTP_KEY_PREFIX + transactionId);
+        compensateTransaction(transaction, "OTP verification window expired - auto-refunded by sweeper");
+        return true;
+    }
+
     private void compensateTransaction(Transaction transaction, String reason) {
         log.warn("SAGA COMPENSATION - refunding: {} amount: {}",
                 transaction.getSenderAccountNumber(),
                 transaction.getAmount());
+
+        transaction.setStatus(TransactionStatus.COMPENSATING);
+        transactionRepository.save(transaction);
 
         accountServiceClient.creditBalance(
                 transaction.getSenderAccountNumber(),
@@ -195,10 +241,9 @@ public class TransactionService {
                 "SAGA_REFUND",
                 reason);
 
-        transaction.setStatus(TransactionStatus.FLAGGED);
+        transaction.setStatus(TransactionStatus.REFUNDED);
         transaction.setFailureReason(reason +
                 " - SAGA Compensation executed, amount refunded at " + LocalDateTime.now());
-
         transactionRepository.save(transaction);
 
         Map<String, Object> refundEvent = new HashMap<>();
@@ -264,7 +309,7 @@ public class TransactionService {
 
     @Transactional
     public void processCleanResult(String transactionID) {
-        Transaction transaction = transactionRepository.findById(transactionID)
+        Transaction transaction = transactionRepository.findByIdForUpdate(transactionID)
                 .orElseThrow(() -> new ResourceNotFoundException(
                         "Transaction not found " + transactionID
                 ));
@@ -275,6 +320,13 @@ public class TransactionService {
         }
 
         completeTransaction(transaction);
+    }
+
+    private boolean constantTimeEquals(String a, String b) {
+        return MessageDigest.isEqual(
+                a.getBytes(StandardCharsets.UTF_8),
+                b.getBytes(StandardCharsets.UTF_8)
+        );
     }
 
     private void verifyAccountOwnership(String accountNumber, String userId, String userRole) {
