@@ -23,10 +23,11 @@ public class TransactionController {
     @PostMapping("/transfer")
     public ResponseEntity<TransactionResponse> transfer(
             @Valid @RequestBody TransferRequest request,
+            @RequestHeader("Idempotency-Key") String idempotencyKey,
             @RequestHeader(value = "X-User-Id", required = false) String userId,
             @RequestHeader(value = "X-User-Role", required = false) String userRole) {
         return ResponseEntity.status(HttpStatus.CREATED)
-                .body(transactionService.transfer(request, userId, userRole));
+                .body(transactionService.transfer(request, idempotencyKey, userId, userRole));
     }
 
     @GetMapping("/{transactionId}")
