@@ -24,3 +24,7 @@ outbox:
   relay:
     enabled: false
     max-retries: 3
+
+saga:
+  otp:
+    sweeper-enabled: false
