@@ -2,10 +2,12 @@ package com.banking.transactionservice.service;
 
 import com.banking.transactionservice.client.AccountServiceClient;
 import com.banking.transactionservice.dto.AccountOwnerResponse;
+import com.banking.transactionservice.dto.BalanceChangeResponse;
 import com.banking.transactionservice.dto.TransactionResponse;
 import com.banking.transactionservice.dto.TransferRequest;
 import com.banking.transactionservice.event.TransactionCompletedEvent;
 import com.banking.transactionservice.event.TransactionInitiatedEvent;
+import com.banking.transactionservice.exception.GlobalExceptionHandler.BusinessValidationException;
 import com.banking.transactionservice.exception.GlobalExceptionHandler.ForbiddenException;
 import com.banking.transactionservice.exception.GlobalExceptionHandler.ResourceNotFoundException;
 import com.banking.transactionservice.model.Transaction;
@@ -15,13 +17,15 @@ import com.banking.transactionservice.repository.TransactionRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.RedisTemplate;
-import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -32,33 +36,60 @@ public class TransactionService {
 
     private final TransactionRepository transactionRepository;
     private final AccountServiceClient accountServiceClient;
-
-    private final KafkaTemplate<String, Object> kafkaTemplate;
+    private final OutboxService outboxService;
+    private final IdempotencyService idempotencyService;
     private final RedisTemplate<String, String> redisTemplate;
-
 
     private static final String TRANSACTION_INITIATED_TOPIC = "transaction.initiated";
     private static final String TRANSACTION_COMPLETED_TOPIC = "transaction.completed";
     private static final String TRANSACTION_REFUNDED_TOPIC = "transaction.refunded";
     private static final String FRAUD_DETECTED_TOPIC = "fraud.detected";
 
+    @Transactional
+    public TransactionResponse transfer(
+            TransferRequest request,
+            String idempotencyKey,
+            String userId,
+            String userRole) {
 
-    public TransactionResponse transfer(TransferRequest request, String userId, String userRole){
+        if (idempotencyKey == null || idempotencyKey.isBlank()) {
+            throw new BusinessValidationException("Idempotency-Key header is required");
+        }
+
+        if (request.getSenderAccountNumber().equals(request.getReceiverAccountNumber())) {
+            throw new BusinessValidationException("Sender and receiver accounts must be different");
+        }
 
         verifyAccountOwnership(request.getSenderAccountNumber(), userId, userRole);
 
-        log.info("SAGA START - Transfer: {} -> {} amount: {}",
+        String requestHash = idempotencyService.computeHash(String.join("|",
+                userId != null ? userId : "",
                 request.getSenderAccountNumber(),
                 request.getReceiverAccountNumber(),
-                request.getAmount());
+                request.getAmount().stripTrailingZeros().toPlainString(),
+                request.getDescription() != null ? request.getDescription() : ""
+        ));
+
+        Optional<TransactionResponse> cached = idempotencyService.findExistingResponse(
+                idempotencyKey, requestHash, TransactionResponse.class);
+        if (cached.isPresent()) {
+            log.info("Idempotent replay for transfer key={}", idempotencyKey);
+            return cached.get();
+        }
+
+        log.info("SAGA START - Transfer: {} -> {} amount: {} key: {}",
+                request.getSenderAccountNumber(),
+                request.getReceiverAccountNumber(),
+                request.getAmount(),
+                idempotencyKey);
 
         String referenceNumber = UUID.randomUUID().toString();
 
-        // SAGA STEP 1: Deduct from sender (idempotent via referenceNumber)
-        accountServiceClient.deductBalance(
+        // SAGA STEP 1: Deduct from sender (idempotent via idempotencyKey)
+        BalanceChangeResponse debitResult = accountServiceClient.deductBalance(
                 request.getSenderAccountNumber(),
                 request.getAmount(),
-                referenceNumber,
+                idempotencyKey,
                 "TRANSFER",
                 request.getDescription());
 
@@ -74,22 +105,32 @@ public class TransactionService {
         Transaction savedTransaction = transactionRepository.save(transaction);
         log.info("Transaction saved as PROCESSING: {}", savedTransaction.getId());
 
-        // SAGA STEP - 2: Publish for fraud check
-        TransactionInitiatedEvent event = new TransactionInitiatedEvent(
+        // SAGA STEP 2: Enqueue outbox event atomically within the same DB transaction
+        Map<String, Object> initiatedPayload = new HashMap<>();
+        initiatedPayload.put("transactionId", savedTransaction.getId());
+        initiatedPayload.put("senderAccountNumber", savedTransaction.getSenderAccountNumber());
+        initiatedPayload.put("receiverAccountNumber", savedTransaction.getReceiverAccountNumber());
+        initiatedPayload.put("amount", savedTransaction.getAmount());
+        initiatedPayload.put("description", savedTransaction.getDescription());
+        if (debitResult != null && debitResult.getBalanceBefore() != null) {
+            initiatedPayload.put("senderBalanceBeforeDebit", debitResult.getBalanceBefore());
+        }
+
+        outboxService.enqueue(
+                "TRANSACTION",
                 savedTransaction.getId(),
-                savedTransaction.getSenderAccountNumber(),
-                savedTransaction.getReceiverAccountNumber(),
-                savedTransaction.getAmount(),
-                savedTransaction.getDescription()
+                TRANSACTION_INITIATED_TOPIC,
+                savedTransaction.getId(),
+                initiatedPayload
         );
+        log.info("SAGA STEP 2 - TransactionInitiatedEvent enqueued in outbox: {}", savedTransaction.getId());
 
-        kafkaTemplate.send(TRANSACTION_INITIATED_TOPIC, savedTransaction.getId(), event);
-        log.info("SAGA STEP 2 - TransactionInitiatedEvent published: {}", savedTransaction.getId());
-
-        return mapToResponse(savedTransaction);
+        TransactionResponse response = mapToResponse(savedTransaction);
+        idempotencyService.saveResponse(idempotencyKey, userId, requestHash, response, HttpStatus.CREATED.value());
+        return response;
     }
 
-    public TransactionResponse getTransaction(String transactionId, String userId, String userRole){
+    public TransactionResponse getTransaction(String transactionId, String userId, String userRole) {
         Transaction transaction = transactionRepository
                 .findById(transactionId)
                 .orElseThrow(() -> new ResourceNotFoundException(
@@ -99,7 +140,7 @@ public class TransactionService {
         return mapToResponse(transaction);
     }
 
-    public List<TransactionResponse> getTransactionHistory(String accountNumber, String userId, String userRole){
+    public List<TransactionResponse> getTransactionHistory(String accountNumber, String userId, String userRole) {
         verifyAccountOwnership(accountNumber, userId, userRole);
         return transactionRepository
                 .findBySenderAccountNumberOrderByCreatedAtDesc(accountNumber)
@@ -108,7 +149,8 @@ public class TransactionService {
                 .collect(Collectors.toList());
     }
 
-    public TransactionResponse verifyOTP(String transactionID, String otp, String userId, String userRole){
+    @Transactional
+    public TransactionResponse verifyOTP(String transactionID, String otp, String userId, String userRole) {
         log.info("OTP verification for the transaction: {}", transactionID);
 
         Transaction transaction = transactionRepository.findById(transactionID)
@@ -121,25 +163,20 @@ public class TransactionService {
         String otpKey = "verification:otp" + transactionID;
         String storedOtp = redisTemplate.opsForValue().get(otpKey);
 
-        if(storedOtp == null){
-            // OTP EXPIRED
+        if (storedOtp == null) {
             log.warn("OTP expired for transaction: {}", transactionID);
             compensateTransaction(transaction, "OTP expired - transaction cancelled and amount refunded");
             return mapToResponse(transaction);
         }
 
-        if(!storedOtp.equals(otp)){
-            // BLOCK ACCOUNT AND REFUND
+        if (!storedOtp.equals(otp)) {
             log.warn("Wrong OTP - blocking account and refunding: {}", transactionID);
             redisTemplate.delete(otpKey);
             blockAccountAndCompensate(transaction,
-                    "Wrong OTP entered - transaction cancelled, "+
-                            "account blocked for security");
-
+                    "Wrong OTP entered - transaction cancelled, account blocked for security");
             return mapToResponse(transaction);
         }
 
-        // OTP correct - complete transaction
         log.info("OTP verified - completing transaction: {}", transactionID);
         redisTemplate.delete(otpKey);
         completeTransaction(transaction);
@@ -151,7 +188,6 @@ public class TransactionService {
                 transaction.getSenderAccountNumber(),
                 transaction.getAmount());
 
-        // CREDIT MONEY BACK TO SENDER SYNCHRONOUSLY (idempotent via transactionId)
         accountServiceClient.creditBalance(
                 transaction.getSenderAccountNumber(),
                 transaction.getAmount(),
@@ -161,40 +197,48 @@ public class TransactionService {
 
         transaction.setStatus(TransactionStatus.FLAGGED);
         transaction.setFailureReason(reason +
-                " - SAGA Compensation executed, amount refunded at "+ LocalDateTime.now());
+                " - SAGA Compensation executed, amount refunded at " + LocalDateTime.now());
 
         transactionRepository.save(transaction);
 
-        // PUBLISH refund event - Notification service will alert user
         Map<String, Object> refundEvent = new HashMap<>();
         refundEvent.put("transactionId", transaction.getId());
         refundEvent.put("senderAccountNumber", transaction.getSenderAccountNumber());
         refundEvent.put("amount", transaction.getAmount());
         refundEvent.put("reason", reason);
 
-        kafkaTemplate.send(TRANSACTION_REFUNDED_TOPIC, transaction.getId(), refundEvent);
+        outboxService.enqueue(
+                "TRANSACTION",
+                transaction.getId(),
+                TRANSACTION_REFUNDED_TOPIC,
+                transaction.getId(),
+                refundEvent
+        );
 
-        log.info("SAGA COMPENSATION COMPLETE - {} refunded to  {}",
+        log.info("SAGA COMPENSATION COMPLETE - {} refunded to {}",
                 transaction.getAmount(), transaction.getSenderAccountNumber());
     }
 
-    private void blockAccountAndCompensate(Transaction transaction, String reason){
-
-        // Publish fraud.detected -> Account Service will block account
+    private void blockAccountAndCompensate(Transaction transaction, String reason) {
         Map<String, Object> fraudEvent = new HashMap<>();
         fraudEvent.put("transactionId", transaction.getId());
         fraudEvent.put("accountNumber", transaction.getSenderAccountNumber());
         fraudEvent.put("reason", reason);
 
-        kafkaTemplate.send(FRAUD_DETECTED_TOPIC, transaction.getSenderAccountNumber(), fraudEvent);
-        log.warn("fraud.detected published - account: {} will be blocked, Kindly contact to the bank",
+        outboxService.enqueue(
+                "TRANSACTION",
+                transaction.getId(),
+                FRAUD_DETECTED_TOPIC,
+                transaction.getSenderAccountNumber(),
+                fraudEvent
+        );
+        log.warn("fraud.detected enqueued in outbox - account: {} will be blocked",
                 transaction.getSenderAccountNumber());
 
-        // SAGA COMPENSATION - refund Sender
         compensateTransaction(transaction, reason);
     }
 
-    private void completeTransaction(Transaction transaction){
+    private void completeTransaction(Transaction transaction) {
         transaction.setStatus(TransactionStatus.COMPLETED);
         transaction.setCompletedAt(LocalDateTime.now());
         transactionRepository.save(transaction);
@@ -207,27 +251,31 @@ public class TransactionService {
                 transaction.getDescription()
         );
 
-        kafkaTemplate.send(TRANSACTION_COMPLETED_TOPIC, transaction.getId(), completedEvent);
+        outboxService.enqueue(
+                "TRANSACTION",
+                transaction.getId(),
+                TRANSACTION_COMPLETED_TOPIC,
+                transaction.getId(),
+                completedEvent
+        );
 
-        log.info("SAGA COMPLETE - Transaction {} completed",
-                transaction.getId());
+        log.info("SAGA COMPLETE - Transaction {} completed & enqueued in outbox", transaction.getId());
     }
 
-    public void processCleanResult(String transactionID){
-
+    @Transactional
+    public void processCleanResult(String transactionID) {
         Transaction transaction = transactionRepository.findById(transactionID)
-                .orElseThrow(() -> new RuntimeException(
-                        "Transaction not found "+transactionID
+                .orElseThrow(() -> new ResourceNotFoundException(
+                        "Transaction not found " + transactionID
                 ));
 
-        if(transaction.getStatus() != TransactionStatus.PROCESSING){
+        if (transaction.getStatus() != TransactionStatus.PROCESSING) {
             log.warn("Transaction {} not PROCESSING - skipping", transactionID);
             return;
         }
 
         completeTransaction(transaction);
     }
-
 
     private void verifyAccountOwnership(String accountNumber, String userId, String userRole) {
         if ("ROLE_ADMIN".equals(userRole)) {
@@ -242,14 +290,11 @@ public class TransactionService {
         }
     }
 
-    private TransactionResponse mapToResponse(Transaction transaction){
-
+    private TransactionResponse mapToResponse(Transaction transaction) {
         TransactionResponse response = new TransactionResponse();
         response.setId(transaction.getId());
-        response.setSenderAccountNumber(
-                transaction.getSenderAccountNumber());
-        response.setReceiverAccountNumber(
-                transaction.getReceiverAccountNumber());
+        response.setSenderAccountNumber(transaction.getSenderAccountNumber());
+        response.setReceiverAccountNumber(transaction.getReceiverAccountNumber());
         response.setAmount(transaction.getAmount());
         response.setType(transaction.getType());
         response.setStatus(transaction.getStatus());
@@ -258,30 +303,6 @@ public class TransactionService {
         response.setFailureReason(transaction.getFailureReason());
         response.setCreatedAt(transaction.getCreatedAt());
         response.setCompletedAt(transaction.getCompletedAt());
-
         return response;
     }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 }

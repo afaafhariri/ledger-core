@@ -10,6 +10,7 @@ import com.banking.accountservice.exception.ResourceNotFoundException;
 import com.banking.accountservice.model.*;
 import com.banking.accountservice.repository.AccountRepository;
 import com.banking.accountservice.repository.LedgerEntryRepository;
+import com.banking.accountservice.repository.ProcessedEventRepository;
 import com.banking.accountservice.security.UserPrincipal;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -38,6 +39,7 @@ public class AccountService {
 
     private final AccountRepository accountRepository;
     private final LedgerEntryRepository ledgerEntryRepository;
+    private final ProcessedEventRepository processedEventRepository;
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
     @Transactional
@@ -270,31 +272,52 @@ public class AccountService {
     }
 
     @KafkaListener(topics = "transaction.completed")
+    @Transactional
     public void consumeTransactionCompleted(@Payload Map<String, Object> payload) {
-        try {
-            String transactionId = (String) payload.get("transactionId");
-            String receiverAccount = (String) payload.get("receiverAccountNumber");
-            BigDecimal amount = new BigDecimal(payload.get("amount").toString());
-            String description = payload.get("description") != null
-                    ? payload.get("description").toString()
-                    : "Transfer received";
+        String transactionId = (String) payload.get("transactionId");
+        String eventId = extractEventId(payload, "transaction.completed", transactionId);
 
-            log.info("Crediting account: {} amount: {} tx: {}", receiverAccount, amount, transactionId);
-            creditBalance(receiverAccount, amount, transactionId, LedgerReferenceType.TRANSFER, description);
-        } catch (Exception e) {
-            log.error("Error crediting account: {}", e.getMessage());
+        if (processedEventRepository.existsById(eventId)) {
+            log.info("Skipping duplicate transaction.completed event: {}", eventId);
+            return;
         }
+
+        String receiverAccount = (String) payload.get("receiverAccountNumber");
+        BigDecimal amount = new BigDecimal(payload.get("amount").toString());
+        String description = payload.get("description") != null
+                ? payload.get("description").toString()
+                : "Transfer received";
+
+        log.info("Crediting account: {} amount: {} tx: {}", receiverAccount, amount, transactionId);
+        creditBalance(receiverAccount, amount, transactionId, LedgerReferenceType.TRANSFER, description);
+        processedEventRepository.save(new ProcessedEvent(eventId, "transaction.completed", LocalDateTime.now()));
     }
 
     @KafkaListener(topics = "fraud.detected")
+    @Transactional
     public void consumeFraudDetected(@Payload Map<String, Object> payload) {
-        try {
-            String accountNumber = (String) payload.get("accountNumber");
-            log.info("Fraud detected — blocking account: {}", accountNumber);
-            blockAccount(accountNumber);
-        } catch (Exception e) {
-            log.error("Error blocking account: {}", e.getMessage());
+        String accountNumber = (String) payload.get("accountNumber");
+        String fallbackId = payload.get("transactionId") != null
+                ? payload.get("transactionId").toString()
+                : accountNumber;
+        String eventId = extractEventId(payload, "fraud.detected", fallbackId);
+
+        if (processedEventRepository.existsById(eventId)) {
+            log.info("Skipping duplicate fraud.detected event: {}", eventId);
+            return;
         }
+
+        log.info("Fraud detected — blocking account: {}", accountNumber);
+        blockAccount(accountNumber);
+        processedEventRepository.save(new ProcessedEvent(eventId, "fraud.detected", LocalDateTime.now()));
+    }
+
+    private String extractEventId(Map<String, Object> payload, String topic, String fallbackId) {
+        Object id = payload.get("eventId");
+        if (id != null && !id.toString().isBlank()) {
+            return id.toString();
+        }
+        return topic + ":" + fallbackId;
     }
 
     private void verifyOwnershipOrPrivileged(Account account, UserPrincipal principal) {
