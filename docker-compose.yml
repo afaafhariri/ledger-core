@@ -1,34 +1,42 @@
-version: '3.8'
-
 services:
 
-  # ---------- INFRA ----------
+  # ---------- INFRASTRUCTURE ----------
 
   redis:
-    image: redis:latest
-    container_name: redis
+    image: redis:7-alpine
+    container_name: ledger-redis
     ports:
       - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     restart: unless-stopped
     networks:
       - banking-network
 
   mysql:
     image: mysql:8.0
-    container_name: mysql
+    container_name: ledger-mysql
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
     ports:
       - "3306:3306"
     volumes:
       - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -uroot -p$$MYSQL_ROOT_PASSWORD"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
     restart: unless-stopped
     networks:
       - banking-network
 
   zookeeper:
     image: confluentinc/cp-zookeeper:7.4.0
-    container_name: zookeeper
+    container_name: ledger-zookeeper
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
@@ -38,7 +46,7 @@ services:
 
   kafka:
     image: confluentinc/cp-kafka:7.4.0
-    container_name: kafka
+    container_name: ledger-kafka
     depends_on:
       - zookeeper
     ports:
@@ -52,71 +60,140 @@ services:
       KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
     restart: unless-stopped
     networks:
       - banking-network
 
-  # ---------- APP SERVICES ----------
+  # ---------- OBSERVABILITY & DEV TOOLS ----------
+
+  zipkin:
+    image: openzipkin/zipkin:latest
+    container_name: ledger-zipkin
+    ports:
+      - "9411:9411"
+    restart: unless-stopped
+    networks:
+      - banking-network
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: ledger-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    restart: unless-stopped
+    networks:
+      - banking-network
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: ledger-kafka-ui
+    ports:
+      - "8090:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: ledger-core
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - banking-network
+
+  # ---------- APPLICATION MICROSERVICES ----------
 
   account-service:
-    image: YOUR_IMAGE/account-service:latest
+    build:
+      context: ./account-service
     container_name: account-service
     ports:
       - "8081:8081"
     environment:
       SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/account_db?createDatabaseIfNotExist=true
       SPRING_DATASOURCE_USERNAME: root
-      SPRING_DATASOURCE_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      SPRING_DATASOURCE_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
       SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      SPRING_DATA_REDIS_HOST: redis
+      JWT_SECRET: ${JWT_SECRET:-ledger-core-dev-jwt-secret-key-must-be-at-least-32-chars!}
+      INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:-ledger-core-internal-service-secret}
+      ZIPKIN_ENDPOINT: http://zipkin:9411/api/v2/spans
     depends_on:
-      - mysql
-      - kafka
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
     restart: unless-stopped
     networks:
       - banking-network
 
   transaction-service:
-    image: YOUR_IMAGE/transaction-service:latest
+    build:
+      context: ./transaction-service
     container_name: transaction-service
     ports:
       - "8082:8082"
     environment:
       SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/transaction_db?createDatabaseIfNotExist=true
       SPRING_DATASOURCE_USERNAME: root
-      SPRING_DATASOURCE_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      SPRING_DATASOURCE_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
       SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
       SPRING_DATA_REDIS_HOST: redis
       ACCOUNT_SERVICE_URL: http://account-service:8081
+      INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:-ledger-core-internal-service-secret}
+      ZIPKIN_ENDPOINT: http://zipkin:9411/api/v2/spans
     depends_on:
-      - mysql
-      - kafka
-      - redis
-      - account-service
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      account-service:
+        condition: service_healthy
     restart: unless-stopped
     networks:
       - banking-network
 
   payment-service:
-    image: YOUR_IMAGE/payment-service:latest
+    build:
+      context: ./payment-service
     container_name: payment-service
     ports:
       - "8083:8083"
     environment:
       SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/payment_db?createDatabaseIfNotExist=true
       SPRING_DATASOURCE_USERNAME: root
-      SPRING_DATASOURCE_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      SPRING_DATASOURCE_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
       SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
-      RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID}
-      RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET}
+      ACCOUNT_SERVICE_URL: http://account-service:8081
+      INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:-ledger-core-internal-service-secret}
+      RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:-rzp_test_changeme}
+      RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET:-changeme}
+      RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET:-changeme}
+      RAZORPAY_MOCK_ENABLED: ${RAZORPAY_MOCK_ENABLED:-false}
+      ZIPKIN_ENDPOINT: http://zipkin:9411/api/v2/spans
     depends_on:
-      - mysql
-      - kafka
+      mysql:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      account-service:
+        condition: service_healthy
     restart: unless-stopped
     networks:
       - banking-network
 
   fraud-detection-service:
-    image: YOUR_IMAGE/fraud-detection-service:latest
+    build:
+      context: ./fraud-detection-service
     container_name: fraud-detection-service
     ports:
       - "8084:8084"
@@ -124,38 +201,57 @@ services:
       SPRING_DATA_REDIS_HOST: redis
       SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
       ACCOUNT_SERVICE_URL: http://account-service:8081
+      INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:-ledger-core-internal-service-secret}
+      ZIPKIN_ENDPOINT: http://zipkin:9411/api/v2/spans
     depends_on:
-      - kafka
-      - redis
-      - account-service
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      account-service:
+        condition: service_healthy
     restart: unless-stopped
     networks:
       - banking-network
 
   notification-service:
-    image: YOUR_IMAGE/notification-service:latest
+    build:
+      context: ./notification-service
     container_name: notification-service
     ports:
       - "8085:8085"
     environment:
       SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      ZIPKIN_ENDPOINT: http://zipkin:9411/api/v2/spans
     depends_on:
-      - kafka
+      kafka:
+        condition: service_healthy
     restart: unless-stopped
     networks:
       - banking-network
 
   api-gateway:
-    image: YOUR_IMAGE/api-gateway:latest
+    build:
+      context: ./api-gateway
     container_name: api-gateway
     ports:
       - "8080:8080"
     environment:
       SPRING_DATA_REDIS_HOST: redis
+      ACCOUNT_SERVICE_URL: http://account-service:8081
+      TRANSACTION_SERVICE_URL: http://transaction-service:8082
+      PAYMENT_SERVICE_URL: http://payment-service:8083
+      JWT_SECRET: ${JWT_SECRET:-ledger-core-dev-jwt-secret-key-must-be-at-least-32-chars!}
+      ZIPKIN_ENDPOINT: http://zipkin:9411/api/v2/spans
     depends_on:
-      - account-service
-      - transaction-service
-      - payment-service
+      redis:
+        condition: service_healthy
+      account-service:
+        condition: service_healthy
+      transaction-service:
+        condition: service_healthy
+      payment-service:
+        condition: service_healthy
     restart: unless-stopped
     networks:
       - banking-network

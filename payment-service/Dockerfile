@@ -1,17 +1,17 @@
+FROM maven:3.9.6-eclipse-temurin-17-alpine AS builder
+WORKDIR /build
+COPY pom.xml .
+RUN mvn -B dependency:go-offline
+COPY src ./src
+RUN mvn -B package -DskipTests
 
-#payment-service/Dockerfile
-
-# Step 1: Use Java 17 as base image
 FROM eclipse-temurin:17-jre-alpine
-
-# Step 2: Set working directory inside container
+RUN apk add --no-cache curl && addgroup -S spring && adduser -S spring -G spring
 WORKDIR /app
-
-# Step 3: Copy the built jar file
-COPY target/payment-service-0.0.1-SNAPSHOT.jar app.jar
-
-# Step 4: Expose port
+COPY --from=builder /build/target/*.jar app.jar
+RUN chown spring:spring app.jar
+USER spring
 EXPOSE 8083
-
-# Step 5: Run the jar
+HEALTHCHECK --interval=30s --timeout=5s --start-period=45s --retries=3 \
+  CMD curl -fsS http://localhost:8083/actuator/health || exit 1
 ENTRYPOINT ["java", "-jar", "app.jar"]
