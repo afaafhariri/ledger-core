@@ -16,3 +16,9 @@ spring:
 outbox:
   relay:
     enabled: false
+
+razorpay:
+  key-id: rzp_test_key
+  key-secret: rzp_test_secret
+  webhook-secret: test_webhook_secret_123
+  mock-enabled: true

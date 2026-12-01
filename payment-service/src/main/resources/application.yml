@@ -30,6 +30,7 @@ razorpay:
   key-id: ${RAZORPAY_KEY_ID:changeme}
   key-secret: ${RAZORPAY_KEY_SECRET:changeme}
   webhook-secret: ${RAZORPAY_WEBHOOK_SECRET:changeme}
+  mock-enabled: ${RAZORPAY_MOCK_ENABLED:false}
 
 account:
   service:
