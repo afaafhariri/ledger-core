@@ -312,6 +312,31 @@ public class AccountService {
         processedEventRepository.save(new ProcessedEvent(eventId, "fraud.detected", LocalDateTime.now()));
     }
 
+    @KafkaListener(topics = "payment.completed")
+    @Transactional
+    public void consumePaymentCompleted(@Payload Map<String, Object> payload) {
+        String paymentId = (String) payload.get("paymentId");
+        String eventId = extractEventId(payload, "payment.completed", paymentId);
+
+        if (processedEventRepository.existsById(eventId)) {
+            log.info("Skipping duplicate payment.completed event: {}", eventId);
+            return;
+        }
+
+        String accountNumber = (String) payload.get("accountNumber");
+        BigDecimal amount = new BigDecimal(payload.get("amount").toString());
+        String razorpayPaymentId = payload.get("razorpayPaymentId") != null
+                ? payload.get("razorpayPaymentId").toString()
+                : "";
+        String description = payload.get("description") != null
+                ? payload.get("description").toString()
+                : "Razorpay deposit (" + razorpayPaymentId + ")";
+
+        log.info("Crediting Razorpay deposit: account={} amount={} paymentId={}", accountNumber, amount, paymentId);
+        creditBalance(accountNumber, amount, paymentId, LedgerReferenceType.RAZORPAY_DEPOSIT, description);
+        processedEventRepository.save(new ProcessedEvent(eventId, "payment.completed", LocalDateTime.now()));
+    }
+
     private String extractEventId(Map<String, Object> payload, String topic, String fallbackId) {
         Object id = payload.get("eventId");
         if (id != null && !id.toString().isBlank()) {

@@ -4,11 +4,14 @@ import com.banking.paymentservice.client.AccountServiceClient;
 import com.banking.paymentservice.dto.AccountOwnerResponse;
 import com.banking.paymentservice.dto.CreatePaymentRequest;
 import com.banking.paymentservice.dto.PaymentOrderResponse;
+import com.banking.paymentservice.dto.PaymentResponse;
 import com.banking.paymentservice.exception.GlobalExceptionHandler.ForbiddenException;
 import com.banking.paymentservice.exception.GlobalExceptionHandler.ResourceNotFoundException;
 import com.banking.paymentservice.model.Payment;
 import com.banking.paymentservice.model.PaymentStatus;
 import com.banking.paymentservice.repository.PaymentRepository;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.razorpay.Order;
 import com.razorpay.RazorpayClient;
 import com.razorpay.RazorpayException;
@@ -22,9 +25,11 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 @Service
 @RequiredArgsConstructor
@@ -35,12 +40,17 @@ public class PaymentService {
     private final OutboxService outboxService;
     private final IdempotencyService idempotencyService;
     private final AccountServiceClient accountServiceClient;
+    private final RazorpaySignatureVerifier signatureVerifier;
+    private final ObjectMapper objectMapper;
 
     @Value("${razorpay.key-id}")
     private String keyId;
 
     @Value("${razorpay.key-secret}")
     private String keySecret;
+
+    @Value("${razorpay.mock-enabled:false}")
+    private boolean mockEnabled;
 
     private static final String PAYMENT_COMPLETED_TOPIC = "payment.completed";
     private static final String PAYMENT_FAILED_TOPIC = "payment.failed";
@@ -68,23 +78,10 @@ public class PaymentService {
             return cached.get();
         }
 
-        log.info("Creating payment order for account: {} amount: {} key: {}",
-                request.getAccountNumber(), request.getAmount(), idempotencyKey);
+        log.info("Creating payment order for account: {} amount: {} key: {} (mock={})",
+                request.getAccountNumber(), request.getAmount(), idempotencyKey, mockEnabled);
 
-        RazorpayClient razorpay = new RazorpayClient(keyId, keySecret);
-
-        // Amount in paise (1 INR = 100 paise)
-        int amountInPaise = request.getAmount()
-                .multiply(BigDecimal.valueOf(100))
-                .intValue();
-
-        JSONObject orderRequest = new JSONObject();
-        orderRequest.put("amount", amountInPaise);
-        orderRequest.put("currency", "INR");
-        orderRequest.put("receipt", "rcpt_" + UUID.randomUUID().toString().replace("-", "").substring(0, 30));
-
-        Order razorpayOrder = razorpay.orders.create(orderRequest);
-        String orderId = razorpayOrder.get("id").toString();
+        String orderId = createGatewayOrderId(request.getAmount());
         log.info("Razorpay order created: {}", orderId);
 
         Payment payment = new Payment();
@@ -109,9 +106,37 @@ public class PaymentService {
         return response;
     }
 
+    public PaymentResponse getPayment(String paymentId, String userId, String userRole) {
+        Payment payment = paymentRepository.findById(paymentId)
+                .orElseThrow(() -> new ResourceNotFoundException("Payment not found: " + paymentId));
+        verifyAccountOwnership(payment.getAccountNumber(), userId, userRole);
+        return mapToResponse(payment);
+    }
+
+    public List<PaymentResponse> getPaymentsForAccount(String accountNumber, String userId, String userRole) {
+        verifyAccountOwnership(accountNumber, userId, userRole);
+        return paymentRepository.findByAccountNumberOrderByCreatedAtDesc(accountNumber)
+                .stream()
+                .map(this::mapToResponse)
+                .collect(Collectors.toList());
+    }
+
+    @Transactional
+    public void handleSignedWebhook(String rawPayload, String signature) {
+        signatureVerifier.verifyOrThrow(rawPayload, signature);
+        try {
+            Map<String, Object> payload = objectMapper.readValue(rawPayload, new TypeReference<>() {});
+            handleWebhook(payload);
+        } catch (ResourceNotFoundException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalArgumentException("Malformed Razorpay webhook JSON payload", e);
+        }
+    }
+
     @Transactional
     public void handleWebhook(Map<String, Object> payload) {
-        log.info("Received Razorpay webhook: {}", payload.get("event"));
+        log.info("Processing verified Razorpay webhook: {}", payload.get("event"));
 
         String event = (String) payload.get("event");
 
@@ -122,20 +147,41 @@ public class PaymentService {
         }
     }
 
+    private String createGatewayOrderId(BigDecimal amount) throws RazorpayException {
+        if (mockEnabled) {
+            return "order_mock_" + UUID.randomUUID().toString().replace("-", "").substring(0, 14);
+        }
+
+        RazorpayClient razorpay = new RazorpayClient(keyId, keySecret);
+
+        int amountInPaise = amount
+                .multiply(BigDecimal.valueOf(100))
+                .intValue();
+
+        JSONObject orderRequest = new JSONObject();
+        orderRequest.put("amount", amountInPaise);
+        orderRequest.put("currency", "INR");
+        orderRequest.put("receipt", "rcpt_" + UUID.randomUUID().toString().replace("-", "").substring(0, 30));
+
+        Order razorpayOrder = razorpay.orders.create(orderRequest);
+        return razorpayOrder.get("id").toString();
+    }
+
     private void handlePaymentSuccess(Map<String, Object> payload) {
         Map<String, Object> paymentData = extractPaymentData(payload);
         String orderId = (String) paymentData.get("order_id");
-        String paymentId = (String) paymentData.get("id");
+        String razorpayPaymentId = (String) paymentData.get("id");
 
-        Payment payment = paymentRepository.findByRazorpayOrderId(orderId)
+        Payment payment = paymentRepository.findByRazorpayOrderIdForUpdate(orderId)
                 .orElseThrow(() -> new ResourceNotFoundException("Payment not found for order: " + orderId));
 
-        if (payment.getStatus() == PaymentStatus.COMPLETED) {
-            log.info("Ignoring duplicate payment.captured webhook for order: {}", orderId);
+        if (payment.getStatus() == PaymentStatus.COMPLETED
+                || (razorpayPaymentId != null && paymentRepository.existsByRazorpayPaymentId(razorpayPaymentId))) {
+            log.info("Ignoring duplicate payment.captured webhook for order={} rzpPayId={}", orderId, razorpayPaymentId);
             return;
         }
 
-        payment.setRazorpayPaymentId(paymentId);
+        payment.setRazorpayPaymentId(razorpayPaymentId);
         payment.setStatus(PaymentStatus.COMPLETED);
         paymentRepository.save(payment);
 
@@ -143,7 +189,7 @@ public class PaymentService {
         event.put("paymentId", payment.getId());
         event.put("accountNumber", payment.getAccountNumber());
         event.put("amount", payment.getAmount());
-        event.put("razorpayPaymentId", paymentId);
+        event.put("razorpayPaymentId", razorpayPaymentId);
         event.put("description", payment.getDescription());
 
         outboxService.enqueue("PAYMENT", payment.getId(), PAYMENT_COMPLETED_TOPIC, payment.getId(), event);
@@ -154,7 +200,7 @@ public class PaymentService {
         Map<String, Object> paymentData = extractPaymentData(payload);
         String orderId = (String) paymentData.get("order_id");
 
-        Payment payment = paymentRepository.findByRazorpayOrderId(orderId)
+        Payment payment = paymentRepository.findByRazorpayOrderIdForUpdate(orderId)
                 .orElseThrow(() -> new ResourceNotFoundException("Payment not found for order: " + orderId));
 
         if (payment.getStatus() == PaymentStatus.FAILED || payment.getStatus() == PaymentStatus.COMPLETED) {
@@ -194,5 +240,21 @@ public class PaymentService {
         Map<String, Object> entity = (Map<String, Object>) payload.get("payload");
         Map<String, Object> paymentWrapper = (Map<String, Object>) entity.get("payment");
         return (Map<String, Object>) paymentWrapper.get("entity");
+    }
+
+    private PaymentResponse mapToResponse(Payment payment) {
+        return PaymentResponse.builder()
+                .id(payment.getId())
+                .razorpayOrderId(payment.getRazorpayOrderId())
+                .razorpayPaymentId(payment.getRazorpayPaymentId())
+                .accountNumber(payment.getAccountNumber())
+                .amount(payment.getAmount())
+                .currency(payment.getCurrency())
+                .status(payment.getStatus())
+                .description(payment.getDescription())
+                .failureReason(payment.getFailureReason())
+                .createdAt(payment.getCreatedAt())
+                .updatedAt(payment.getUpdatedAt())
+                .build();
     }
 }

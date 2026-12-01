@@ -22,6 +22,7 @@ import org.springframework.test.context.ActiveProfiles;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -160,5 +161,36 @@ class AccountLedgerConcurrencyTest {
                 .map(e -> e.getEntryType() == LedgerEntryType.CREDIT ? e.getAmount() : e.getAmount().negate())
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
         assertThat(ledgerNet).isEqualByComparingTo(finalBalance);
+    }
+
+    @Test
+    void razorpayPaymentCompletedCreditsAccountIdempotentlyWithDepositLedgerEntry() {
+        AccountResponse acc = accountService.createAccount(
+                new CreateAccountRequest("Dave", "dave@example.com", "6666666666",
+                        AccountType.SAVINGS, new BigDecimal("1000.00")),
+                user
+        );
+
+        Map<String, Object> paymentEvent = Map.of(
+                "eventId", "evt-pay-1",
+                "paymentId", "pay-db-1",
+                "accountNumber", acc.getAccountNumber(),
+                "amount", new BigDecimal("2500.00"),
+                "razorpayPaymentId", "pay_rzp_777",
+                "description", "Razorpay wallet top-up"
+        );
+
+        accountService.consumePaymentCompleted(paymentEvent);
+        accountService.consumePaymentCompleted(paymentEvent); // Duplicate delivery
+
+        assertThat(accountService.getBalance(acc.getAccountNumber(), user))
+                .isEqualByComparingTo("3500.00");
+
+        List<LedgerEntry> entries = ledgerEntryRepository
+                .findByAccountNumberOrderByCreatedAtAsc(acc.getAccountNumber());
+        assertThat(entries).hasSize(2);
+        assertThat(entries.get(1).getReferenceType()).isEqualTo(LedgerReferenceType.RAZORPAY_DEPOSIT);
+        assertThat(entries.get(1).getEntryType()).isEqualTo(LedgerEntryType.CREDIT);
+        assertThat(entries.get(1).getAmount()).isEqualByComparingTo("2500.00");
     }
 }
