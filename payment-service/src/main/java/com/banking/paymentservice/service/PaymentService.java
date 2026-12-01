@@ -1,6 +1,6 @@
 package com.banking.paymentservice.service;
 
-import com.banking.paymentservice.client.AccountServiceClient;
+import com.banking.paymentservice.client.ResilientAccountClient;
 import com.banking.paymentservice.dto.AccountOwnerResponse;
 import com.banking.paymentservice.dto.CreatePaymentRequest;
 import com.banking.paymentservice.dto.PaymentOrderResponse;
@@ -39,7 +39,7 @@ public class PaymentService {
     private final PaymentRepository paymentRepository;
     private final OutboxService outboxService;
     private final IdempotencyService idempotencyService;
-    private final AccountServiceClient accountServiceClient;
+    private final ResilientAccountClient accountServiceClient;
     private final RazorpaySignatureVerifier signatureVerifier;
     private final ObjectMapper objectMapper;
 

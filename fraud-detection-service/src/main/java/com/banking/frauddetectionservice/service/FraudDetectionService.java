@@ -1,6 +1,6 @@
 package com.banking.frauddetectionservice.service;
 
-import com.banking.frauddetectionservice.client.AccountServiceClient;
+import com.banking.frauddetectionservice.client.ResilientAccountClient;
 import com.banking.frauddetectionservice.model.FraudCheckResult;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -26,7 +26,7 @@ public class FraudDetectionService {
     private static final String VERIFICATION_REQUIRED_TOPIC = "verification.required";
     private static final String FRAUD_CHECK_CLEAN_RESULT_TOPIC = "fraud.check.clean";
 
-    private final AccountServiceClient accountServiceClient;
+    private final ResilientAccountClient accountServiceClient;
     private final KafkaTemplate<String, Object> kafkaTemplate;
     private final RedisTemplate<String, String> redisTemplate;
 

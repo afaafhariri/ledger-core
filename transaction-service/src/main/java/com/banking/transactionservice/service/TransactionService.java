@@ -1,6 +1,6 @@
 package com.banking.transactionservice.service;
 
-import com.banking.transactionservice.client.AccountServiceClient;
+import com.banking.transactionservice.client.ResilientAccountClient;
 import com.banking.transactionservice.dto.AccountOwnerResponse;
 import com.banking.transactionservice.dto.BalanceChangeResponse;
 import com.banking.transactionservice.dto.TransactionResponse;
@@ -40,7 +40,7 @@ public class TransactionService {
     public static final int MAX_OTP_ATTEMPTS = 3;
 
     private final TransactionRepository transactionRepository;
-    private final AccountServiceClient accountServiceClient;
+    private final ResilientAccountClient accountServiceClient;
     private final OutboxService outboxService;
     private final IdempotencyService idempotencyService;
     private final RedisTemplate<String, String> redisTemplate;

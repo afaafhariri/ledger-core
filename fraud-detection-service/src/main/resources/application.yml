@@ -3,10 +3,14 @@ spring:
     name: fraud-detection-service
   data:
     redis:
-      host: redis
-      port: 6379
+      host: ${SPRING_DATA_REDIS_HOST:localhost}
+      port: ${SPRING_DATA_REDIS_PORT:6379}
   kafka:
-    bootstrap-servers: localhost:29092
+    bootstrap-servers: ${SPRING_KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    listener:
+      observation-enabled: true
+    template:
+      observation-enabled: true
     consumer:
       group-id: fraud-detection-group
       auto-offset-reset: earliest
@@ -26,11 +30,17 @@ spring:
     producer:
       key-serializer: org.apache.kafka.common.serialization.StringSerializer
       value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+  cloud:
+    openfeign:
+      client:
+        config:
+          default:
+            connectTimeout: 2000
+            readTimeout: 5000
 
 server:
   port: 8084
 
-# Account Service URL for Feign Client (Balance Check - Pattern 3)
 account:
   service:
     url: ${ACCOUNT_SERVICE_URL:http://account-service:8081}
@@ -38,14 +48,49 @@ account:
 internal:
   service-key: ${INTERNAL_SERVICE_KEY:ledger-core-internal-service-secret}
 
-# Fraud Detection Rules
 fraud:
   max-transactions-per-minute: 5
   suspicious-amount-multiplier: 3.0
   max-balance-percentage: 0.90
 
+resilience4j:
+  circuitbreaker:
+    instances:
+      accountService:
+        slidingWindowType: COUNT_BASED
+        slidingWindowSize: 10
+        minimumNumberOfCalls: 5
+        failureRateThreshold: 50
+        waitDurationInOpenState: 15s
+        ignoreExceptions:
+          - feign.FeignException.FeignClientException
+  retry:
+    instances:
+      accountService:
+        maxAttempts: 3
+        waitDuration: 300ms
+        enableExponentialBackoff: true
+        exponentialBackoffMultiplier: 2
+        retryExceptions:
+          - feign.FeignException.FeignServerException
+          - feign.RetryableException
+          - java.io.IOException
+
 management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,prometheus,metrics,circuitbreakers
+  health:
+    circuitbreakers:
+      enabled: true
+  tracing:
+    sampling:
+      probability: ${TRACING_SAMPLING_PROBABILITY:1.0}
+  zipkin:
+    tracing:
+      endpoint: ${ZIPKIN_ENDPOINT:http://zipkin:9411/api/v2/spans}
+
+logging:
+  pattern:
+    level: "%5p [${spring.application.name:},%X{traceId:-},%X{spanId:-}]"
