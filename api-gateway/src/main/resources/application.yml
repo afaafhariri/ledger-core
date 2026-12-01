@@ -53,6 +53,39 @@ spring:
                 redis-rate-limiter.replenishRate: 5
                 redis-rate-limiter.burstCapacity: 10
 
+        # Aggregated OpenAPI Docs Routes
+        - id: account-service-docs
+          uri: ${ACCOUNT_SERVICE_URL:http://account-service:8081}
+          predicates:
+            - Path=/v3/api-docs/accounts
+          filters:
+            - SetPath=/v3/api-docs
+
+        - id: transaction-service-docs
+          uri: ${TRANSACTION_SERVICE_URL:http://transaction-service:8082}
+          predicates:
+            - Path=/v3/api-docs/transactions
+          filters:
+            - SetPath=/v3/api-docs
+
+        - id: payment-service-docs
+          uri: ${PAYMENT_SERVICE_URL:http://payment-service:8083}
+          predicates:
+            - Path=/v3/api-docs/payments
+          filters:
+            - SetPath=/v3/api-docs
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
+    urls:
+      - name: Account & Auth Service
+        url: /v3/api-docs/accounts
+      - name: Transaction & SAGA Service
+        url: /v3/api-docs/transactions
+      - name: Razorpay Payment Service
+        url: /v3/api-docs/payments
+
 jwt:
   secret: ${JWT_SECRET:ledger-core-dev-jwt-secret-key-must-be-at-least-32-chars!}
 
@@ -63,4 +96,14 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info,gateway,prometheus
+        include: health,info,gateway,prometheus,metrics
+  tracing:
+    sampling:
+      probability: ${TRACING_SAMPLING_PROBABILITY:1.0}
+  zipkin:
+    tracing:
+      endpoint: ${ZIPKIN_ENDPOINT:http://zipkin:9411/api/v2/spans}
+
+logging:
+  pattern:
+    level: "%5p [${spring.application.name:},%X{traceId:-},%X{spanId:-}]"

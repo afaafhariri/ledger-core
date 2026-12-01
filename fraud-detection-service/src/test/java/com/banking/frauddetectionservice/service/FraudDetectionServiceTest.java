@@ -1,6 +1,6 @@
 package com.banking.frauddetectionservice.service;
 
-import com.banking.frauddetectionservice.client.AccountServiceClient;
+import com.banking.frauddetectionservice.client.ResilientAccountClient;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -24,7 +24,7 @@ import static org.mockito.Mockito.*;
 class FraudDetectionServiceTest {
 
     @Mock
-    private AccountServiceClient accountServiceClient;
+    private ResilientAccountClient accountServiceClient;
     @Mock
     private KafkaTemplate<String, Object> kafkaTemplate;
     @Mock

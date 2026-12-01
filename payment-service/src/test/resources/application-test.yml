@@ -22,3 +22,7 @@ razorpay:
   key-secret: rzp_test_secret
   webhook-secret: test_webhook_secret_123
   mock-enabled: true
+
+management:
+  tracing:
+    enabled: false

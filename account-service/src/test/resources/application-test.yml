@@ -15,3 +15,7 @@ spring:
   kafka:
     listener:
       auto-startup: false
+
+management:
+  tracing:
+    enabled: false

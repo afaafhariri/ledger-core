@@ -17,21 +17,17 @@ public class TransactionEventConsumer {
 
     /**
      * Listens to transaction.initiated topic.
-     * Every transaction goes through fraud check be fore completing.
+     * Failures propagate to DefaultErrorHandler for exponential retry and DLT routing.
      */
     @KafkaListener(
             topics = "transaction.initiated",
             groupId = "fraud-detection-group"
     )
-    public void consumeTransactionInitiated(
-            @Payload Map<String, Object> payload) {
-        log.info("Received transaction for fraud check: {}",
-                payload.get("transactionId"));
-
-        try {
-            fraudDetectionService.checkTransaction(payload);
-        } catch (Exception e) {
-            log.error("Error in fraud detection: {}", e.getMessage());
+    public void consumeTransactionInitiated(@Payload Map<String, Object> payload) {
+        if (payload == null || payload.get("transactionId") == null) {
+            throw new IllegalArgumentException("Missing transactionId in transaction.initiated event");
         }
+        log.info("Received transaction for fraud check: {}", payload.get("transactionId"));
+        fraudDetectionService.checkTransaction(payload);
     }
 }

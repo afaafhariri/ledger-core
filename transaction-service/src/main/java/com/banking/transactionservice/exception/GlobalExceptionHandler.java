@@ -1,5 +1,6 @@
 package com.banking.transactionservice.exception;
 
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
 import org.springframework.validation.FieldError;
@@ -65,6 +66,12 @@ public class GlobalExceptionHandler {
         }
         problem.setProperty("errors", fieldErrors);
         return problem;
+    }
+
+    @ExceptionHandler(CallNotPermittedException.class)
+    public ProblemDetail handleCircuitOpen(CallNotPermittedException ex) {
+        return buildProblem(HttpStatus.SERVICE_UNAVAILABLE, "Service Temporarily Unavailable",
+                "Downstream Account Service is temporarily unavailable. Please retry shortly.");
     }
 
     @ExceptionHandler(Exception.class)

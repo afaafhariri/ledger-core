@@ -28,3 +28,7 @@ outbox:
 saga:
   otp:
     sweeper-enabled: false
+
+management:
+  tracing:
+    enabled: false
